@@ -88,13 +88,40 @@ export async function connectSwarmForge(
   };
   // The raw URL is used only by the transport. Every display and error surface,
   // including dashboard refresh/control calls, retains the credential context.
-  await attempt(() =>
-    client.connect(
-      new StreamableHTTPClientTransport(new URL(url), {
-        requestInit: headers ? { headers } : undefined,
-      }),
-    ),
-  );
+  await attempt(async () => {
+    const endpoint = new URL(url);
+    const transport = new StreamableHTTPClientTransport(endpoint, {
+      requestInit: headers ? { headers } : undefined,
+    });
+    const { hostname } = endpoint;
+    // URL canonicalizes IP literals, so no DNS lookup is needed here.
+    const isLoopback =
+      hostname === "localhost" ||
+      hostname === "localhost." ||
+      hostname === "[::1]" ||
+      /^127(?:\.\d{1,3}){3}$/.test(hostname) ||
+      /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(hostname);
+    const timeout = isLoopback ? 2_000 : 10_000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        client.connect(transport, { timeout }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(new Error("MCP server did not complete initialization")),
+            timeout,
+          );
+        }),
+      ]);
+    } catch (error) {
+      // Stop in-flight initialization, without limiting any later tool calls.
+      await transport.close().catch(() => undefined);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  });
   const call = async <T>(name: string, args: Record<string, unknown>) =>
     attempt(async () =>
       structured<T>(await client.callTool({ name, arguments: args })),
